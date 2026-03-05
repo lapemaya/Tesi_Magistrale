@@ -1,0 +1,22 @@
+/De-Fake/Datasets/
+/De-Fake/blipmodels/
+/De-Fake/models/
+/De-Fake/fft_results/
+/De-Fake/Difference fft/
+/De-Fake/Json_folder/
+/De-Fake/Risultati/
+/De-Fake/results/
+/De-Fake/clip_linear.pt
+/De-Fake/train.py
+/De-Fake/test_fgsm_dragon.sh
+/De-Fake/dragon_Regular_train_SD_3.json
+/De-Fake/environment.yaml
+/De-Fake/clipdatasets.py
+/De-Fake/LICENSE
+/De-Fake/finetune_clip.pt
+/De-Fake/Datasets names
+/De-Fake/grafico.ply
+/De-Fake/sd3_vs_real.png
+/De-Fake/sd3_vs_sd15.png
+/De-Fake/requirements.txt
+/De-Fake/test.py
