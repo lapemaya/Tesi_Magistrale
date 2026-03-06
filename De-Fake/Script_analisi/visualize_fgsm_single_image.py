@@ -1,5 +1,6 @@
 import os
 import io
+import sys
 import argparse
 import json
 
@@ -16,6 +17,12 @@ from torchvision import transforms
 
 from datasets import load_dataset
 # from blipmodels import blip_decoder
+
+# Add parent directory to path for blipmodels import
+_script_dir = os.path.dirname(os.path.abspath(__file__))
+_parent_dir = os.path.dirname(_script_dir)
+if _parent_dir not in sys.path:
+    sys.path.insert(0, _parent_dir)
 
 # NEW: make BLIP optional (repo may have empty/truncated blipmodels/vit.py)
 try:
@@ -388,7 +395,15 @@ def load_image_from_json_manifest(
     if pil_img is None:
         raise ValueError("Could not load image from JSON record (no valid path, and/or HF fallback not configured)")
 
-    return pil_img.convert("RGB"), label, identifier
+    # Extract prompt if available (for fallback when BLIP is not available)
+    prompt = None
+    if "extra" in rec and isinstance(rec["extra"], dict):
+        if "json" in rec["extra"] and isinstance(rec["extra"]["json"], dict):
+            prompt = rec["extra"]["json"].get("prompt")
+    if prompt is None:
+        prompt = rec.get("prompt")  # fallback: direct field
+
+    return pil_img.convert("RGB"), label, identifier, prompt
 
 
 def _load_image_any(value) -> Image.Image:
@@ -444,7 +459,7 @@ def _pick_first_existing_field(example: dict, candidates: list) -> str:
 
 
 def attack_single_image(image_input, model, linear, blip, preprocess, tform, device,
-                       epsilons, true_label=1):
+                       epsilons, true_label=1, json_prompt=None):
     """
     Apply FGSM attack on a single image with multiple epsilon values.
 
@@ -483,8 +498,13 @@ def attack_single_image(image_input, model, linear, blip, preprocess, tform, dev
         caption_str = caption[0] if isinstance(caption, (list, tuple)) and len(caption) > 0 else str(caption)
         print(f"Caption: {caption_str}")
     else:
-        print("BLIP disabled/unavailable. Using empty caption.")
-        caption_str = ""
+        # BLIP not available: use prompt from JSON if available
+        if json_prompt:
+            caption_str = json_prompt
+            print(f"BLIP disabled/unavailable. Using prompt from JSON: {caption_str}")
+        else:
+            caption_str = ""
+            print("BLIP disabled/unavailable. Using empty caption.")
 
     # Tokenize caption (this stays fixed)
     text = clip.tokenize([caption_str], truncate=True).to(device)
@@ -815,7 +835,7 @@ def main():
 
     # Load image based on mode
     if args.input_json is not None:
-        img, json_label, identifier = load_image_from_json_manifest(
+        img, json_label, identifier, json_prompt = load_image_from_json_manifest(
             args.input_json,
             index_in_json=args.json_index,
             hf_dataset=args.json_hf_dataset,
@@ -839,6 +859,7 @@ def main():
 
         # Run attack on PIL
         img_input = img
+        json_prompt_to_use = json_prompt
 
     elif args.dataset is not None:
         img, dataset_label = load_image_from_dataset(
@@ -861,10 +882,12 @@ def main():
 
         image_source = f"{args.dataset} (split: {args.split}, index: {args.index})"
         img_input = img
+        json_prompt_to_use = None
 
     else:
         # Local file
         img_input = args.image
+        json_prompt_to_use = None
 
         if args.force_label is not None:
             true_label = int(args.force_label)
@@ -894,7 +917,7 @@ def main():
 
     results = attack_single_image(
         img_input, model, linear, blip, preprocess, tform, device,
-        epsilons, true_label=true_label
+        epsilons, true_label=true_label, json_prompt=json_prompt_to_use
     )
 
     os.makedirs(os.path.dirname(args.output) or '.', exist_ok=True)

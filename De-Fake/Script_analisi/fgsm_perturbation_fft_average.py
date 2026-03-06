@@ -2,7 +2,7 @@ import os
 import io
 import json
 import argparse
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, Optional, Tuple, List
 from pathlib import Path
 
 import numpy as np
@@ -187,7 +187,15 @@ def iter_images_from_json_manifest(
         if pil_img is None:
             continue
 
-        yield pil_img.convert("RGB"), (int(label) if label is not None else None), identifier
+        # Extract prompt if available (for fallback when BLIP is not available)
+        prompt = None
+        if "extra" in rec and isinstance(rec["extra"], dict):
+            if "json" in rec["extra"] and isinstance(rec["extra"]["json"], dict):
+                prompt = rec["extra"]["json"].get("prompt")
+        if prompt is None:
+            prompt = rec.get("prompt")  # fallback: direct field
+
+        yield pil_img.convert("RGB"), (int(label) if label is not None else None), identifier, prompt
 
 
 def iter_images_from_folder(
@@ -196,7 +204,7 @@ def iter_images_from_folder(
     subset: Optional[int] = None,
     reverse: bool = False,
     recursive: bool = True,
-) -> Iterator[Tuple[Image.Image, Optional[int], str]]:
+) -> Iterator[Tuple[Image.Image, Optional[int], str, Optional[str]]]:
     root = Path(folder)
     if not root.exists():
         return
@@ -218,7 +226,7 @@ def iter_images_from_folder(
 
     for p in files:
         try:
-            yield _safe_open_image_rgb(str(p)), None, p.name
+            yield _safe_open_image_rgb(str(p)), None, p.name, None
         except Exception:
             continue
 
@@ -269,6 +277,51 @@ def normalize_to_minus1_1(arr: np.ndarray) -> np.ndarray:
     return ((arr - mn) / (mx - mn) * 2.0 - 1.0).astype(np.float32)
 
 
+def _format_epsilon_for_filename(eps: float) -> str:
+    """Stable epsilon string for filenames.
+
+    Uses a fixed precision then trims trailing zeros to avoid float artifacts.
+    Example: 0.001 -> "0.001", 0.01 -> "0.01".
+    """
+    s = f"{float(eps):.10f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
+def _build_epsilon_list(
+    epsilon: float,
+    epsilon_start: Optional[float],
+    epsilon_end: Optional[float],
+    epsilon_steps: Optional[int],
+) -> List[float]:
+    # Range mode if any range arg is provided
+    range_mode = any(v is not None for v in (epsilon_start, epsilon_end, epsilon_steps))
+    if not range_mode:
+        if epsilon < 0:
+            raise SystemExit("Error: --epsilon must be >= 0")
+        return [float(epsilon)]
+
+    if epsilon_start is None or epsilon_end is None or epsilon_steps is None:
+        raise SystemExit("Error: when using epsilon range you must set --epsilon_start, --epsilon_end and --epsilon_steps")
+
+    if epsilon_steps < 1:
+        raise SystemExit("Error: --epsilon_steps must be >= 1")
+    if epsilon_start < 0 or epsilon_end < 0:
+        raise SystemExit("Error: epsilon values must be >= 0")
+    if epsilon_start > epsilon_end:
+        raise SystemExit("Error: --epsilon_start must be <= --epsilon_end")
+    if epsilon_steps == 1 and abs(float(epsilon_start) - float(epsilon_end)) > 1e-12:
+        raise SystemExit("Error: with --epsilon_steps 1 you must have epsilon_start == epsilon_end")
+
+    eps = np.linspace(float(epsilon_start), float(epsilon_end), int(epsilon_steps), dtype=np.float64)
+
+    # De-dup within numerical tolerance (can happen if start==end or very small ranges)
+    out: List[float] = []
+    for v in eps.tolist():
+        if not out or abs(out[-1] - float(v)) > 1e-15:
+            out.append(float(v))
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="FGSM attack: accumulate average FFT spectrum of the pixel perturbation (adv-clean)."
@@ -306,10 +359,20 @@ def main():
 
     parser.add_argument('--debug', action='store_true',
                         help='Print per-sample errors and extra diagnostics.')
+    
+    parser.add_argument('--no_blip', action='store_true',
+                        help='(Not used in this script - kept for consistency) This script always uses prompts from JSON when available.')
 
     # Attack params
     parser.add_argument('--epsilon', type=float, default=0.01,
                         help='FGSM epsilon in pixel space [0,1] (default: 0.01).')
+    parser.add_argument('--epsilon_start', type=float, default=None,
+                        help='If set (with --epsilon_end/--epsilon_steps), run multiple epsilons from start to end (inclusive).')
+    parser.add_argument('--epsilon_end', type=float, default=None,
+                        help='End epsilon for multi-epsilon run (inclusive).')
+    parser.add_argument('--epsilon_steps', type=int, default=None,
+                        help='Number of epsilon values between start and end (inclusive).')
+
     parser.add_argument('--force_label', type=int, default=1, choices=[0, 1],
                         help='Ground-truth label used for loss (default: 1=FAKE).')
 
@@ -329,6 +392,10 @@ def main():
                         help='Optional tag added to output filenames.')
 
     args = parser.parse_args()
+
+    eps_list = _build_epsilon_list(args.epsilon, args.epsilon_start, args.epsilon_end, args.epsilon_steps)
+    if len(eps_list) > 1 and args.epsilon is not None:
+        print(f"Running multi-epsilon mode: {len(eps_list)} epsilons from {eps_list[0]:g} to {eps_list[-1]:g}")
 
     # Validate input mode
     mode_count = sum([args.folder is not None, args.dataset is not None, args.input_json is not None])
@@ -369,70 +436,72 @@ def main():
     linear.eval()
     linear = linear.to(device)
 
-    # Build iterator
-    total_planned = args.subset
-    if args.folder is not None:
-        recursive = True
-        if args.no_recursive:
-            recursive = False
-        elif args.recursive:
+    def build_iterator():
+        """Rebuild the input iterator (needed because iterators are consumed)."""
+        total_planned = args.subset
+        if args.folder is not None:
             recursive = True
+            if args.no_recursive:
+                recursive = False
+            elif args.recursive:
+                recursive = True
 
-        root = Path(args.folder)
-        if not root.exists():
-            raise SystemExit(f"Error: Folder does not exist: {args.folder}")
+            root = Path(args.folder)
+            if not root.exists():
+                raise SystemExit(f"Error: Folder does not exist: {args.folder}")
 
-        # Pre-check: count images before building iterator
-        exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-        if root.is_file():
-            n_total = 1 if root.suffix.lower() in exts else 0
-        elif root.is_dir():
-            if recursive:
-                n_total = sum(1 for p in root.rglob('*') if p.is_file() and p.suffix.lower() in exts)
+            # Pre-check: count images before building iterator
+            exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+            if root.is_file():
+                n_total = 1 if root.suffix.lower() in exts else 0
+            elif root.is_dir():
+                if recursive:
+                    n_total = sum(1 for p in root.rglob('*') if p.is_file() and p.suffix.lower() in exts)
+                else:
+                    n_total = sum(1 for p in root.iterdir() if p.is_file() and p.suffix.lower() in exts)
             else:
-                n_total = sum(1 for p in root.iterdir() if p.is_file() and p.suffix.lower() in exts)
-        else:
-            n_total = 0
+                n_total = 0
 
-        print(f"Folder: {args.folder}")
-        print(f"  Exists: {root.exists()}")
-        print(f"  Recursive: {recursive}")
-        print(f"  Total images found: {n_total}")
-        print(f"  Supported extensions: {', '.join(sorted(exts))}")
+            print(f"Folder: {args.folder}")
+            print(f"  Exists: {root.exists()}")
+            print(f"  Recursive: {recursive}")
+            print(f"  Total images found: {n_total}")
+            print(f"  Supported extensions: {', '.join(sorted(exts))}")
 
-        if n_total == 0:
-            raise SystemExit(
-                f"\nError: No images found in '{args.folder}'.\n"
-                f"  Recursive mode: {recursive}\n"
-                f"  Supported extensions: {', '.join(sorted(exts))}\n"
-                f"Hint: Check the path is correct and contains image files."
+            if n_total == 0:
+                raise SystemExit(
+                    f"\nError: No images found in '{args.folder}'.\n"
+                    f"  Recursive mode: {recursive}\n"
+                    f"  Supported extensions: {', '.join(sorted(exts))}\n"
+                    f"Hint: Check the path is correct and contains image files."
+                )
+
+            iterator = iter_images_from_folder(
+                args.folder,
+                subset=args.subset,
+                reverse=args.reverse,
+                recursive=recursive,
             )
+            return iterator, total_planned
 
-        iterator = iter_images_from_folder(
-            args.folder,
-            subset=args.subset,
-            reverse=args.reverse,
-            recursive=recursive,
-        )
+        if args.input_json is not None:
+            if not os.path.exists(args.input_json):
+                raise SystemExit(f"Error: JSON manifest does not exist: {args.input_json}")
 
+            print(f"Loading JSON manifest: {args.input_json}")
+            iterator = iter_images_from_json_manifest(
+                args.input_json,
+                subset=args.subset,
+                reverse=args.reverse,
+                expected_label=args.json_expected_label if hasattr(args, 'json_expected_label') else None,
+                hf_dataset=args.dataset,
+                hf_config=args.json_hf_config,
+                hf_split=args.split,
+                hf_image_field=args.json_image_field,
+                hf_no_streaming=args.json_no_streaming,
+            )
+            return iterator, total_planned
 
-    elif args.input_json is not None:
-        if not os.path.exists(args.input_json):
-            raise SystemExit(f"Error: JSON manifest does not exist: {args.input_json}")
-
-        print(f"Loading JSON manifest: {args.input_json}")
-        iterator = iter_images_from_json_manifest(
-            args.input_json,
-            subset=args.subset,
-            reverse=args.reverse,
-            expected_label=args.json_expected_label if hasattr(args, 'json_expected_label') else None,
-            hf_dataset=args.dataset,
-            hf_config=args.json_hf_config,
-            hf_split=args.split,
-            hf_image_field=args.json_image_field,
-            hf_no_streaming=args.json_no_streaming,
-        )
-    else:
         # HF dataset direct
         config = args.config
         print(f"Loading HuggingFace dataset: {args.dataset}")
@@ -459,7 +528,6 @@ def main():
         def _hf_iter():
             n = 0
             if args.no_streaming:
-                # map-style dataset
                 end = len(ds) if args.subset is None else min(len(ds), args.subset)
                 indices = range(end)
                 if args.reverse:
@@ -471,7 +539,7 @@ def main():
                         img = _load_image_any(ex.get(field)).convert('RGB')
                     except Exception:
                         continue
-                    yield img, (int(ex['label']) if 'label' in ex and ex['label'] is not None else None), str(i)
+                    yield img, (int(ex['label']) if 'label' in ex and ex['label'] is not None else None), str(i), None
             else:
                 for i, ex in enumerate(ds):
                     if args.subset is not None and n >= args.subset:
@@ -481,163 +549,253 @@ def main():
                         img = _load_image_any(ex.get(field)).convert('RGB')
                     except Exception:
                         continue
-                    yield img, (int(ex['label']) if 'label' in ex and ex['label'] is not None else None), str(i)
+                    yield img, (int(ex['label']) if 'label' in ex and ex['label'] is not None else None), str(i), None
                     n += 1
 
-        iterator = _hf_iter()
+        return _hf_iter(), total_planned
 
-    # Accumulators
-    sum_spec = None
-    count = 0
-    skipped = 0
-    per_sample_linf = []
+    def run_for_epsilon(epsilon_value: float):
+        iterator, total_planned = build_iterator()
 
-    pbar = tqdm(total=total_planned, desc='Images')
+        # Accumulators
+        sum_spec = None
+        count = 0
+        skipped = 0
+        per_sample_linf = []
 
-    for img, _label, identifier in iterator:
+        pbar = tqdm(total=total_planned, desc=f'Images (eps={epsilon_value:g})')
+
+        for img, _label, identifier, json_prompt in iterator:
+            try:
+                # Prepare pixel tensor and normalize
+                img_0_1 = _clip_preprocess_pixel_0_1(img, device)
+                img_0_1.requires_grad_(True)
+                img_norm = _clip_normalize(img_0_1)
+
+                # Caption: use prompt from JSON if available, otherwise empty
+                caption_str = json_prompt if json_prompt else ""
+                text = clip.tokenize([caption_str], truncate=True).to(device)
+                with torch.no_grad():
+                    text_features = model.encode_text(text)
+
+                image_features = model.encode_image(img_norm)
+                emb = torch.cat((image_features, text_features), 1)
+                output = linear(emb.float())
+
+                true_label = int(args.force_label)
+                loss = F.cross_entropy(output, torch.tensor([true_label], device=device))
+
+                model.zero_grad(set_to_none=True)
+                linear.zero_grad(set_to_none=True)
+                if img_0_1.grad is not None:
+                    img_0_1.grad.zero_()
+                loss.backward()
+
+                grad = img_0_1.grad.detach()
+                adv_0_1 = fgsm_attack_pixel_space(img_0_1.detach(), float(epsilon_value), grad)
+
+                delta = (adv_0_1 - img_0_1.detach())  # (1,3,H,W)
+                per_sample_linf.append(float(delta.abs().max().item()))
+
+                if args.delta_mode == 'abs':
+                    delta = delta.abs()
+
+                delta_np = delta[0].detach().cpu().numpy().transpose(1, 2, 0)  # HWC
+
+                spec = compute_fft_log_spectrum(delta_np)
+                spec_n = normalize_to_minus1_1(spec)
+
+                if sum_spec is None:
+                    sum_spec = np.zeros_like(spec_n, dtype=np.float64)
+
+                sum_spec += spec_n.astype(np.float64)
+                count += 1
+                pbar.update(1)
+
+            except Exception as e:
+                skipped += 1
+                if args.debug:
+                    print(f"[debug] Skipping {identifier}: {type(e).__name__}: {e}")
+                pbar.update(1)
+                continue
+
+        pbar.close()
+
+        if count == 0:
+            raise SystemExit('No images were successfully processed.')
+
+        avg_spec = (sum_spec / float(count)).astype(np.float32)
+
+        os.makedirs(args.output_dir, exist_ok=True)
+
+        tag = args.tag or ''
+        tag = f'_{tag}' if tag else ''
+
+        eps_str = _format_epsilon_for_filename(epsilon_value)
+
+        out_npy = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{eps_str}{tag}.npy')
+        np.save(out_npy, avg_spec)
+
+        # Visualization
+        vis = (avg_spec + 1.0) / 2.0
+        out_png = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{eps_str}{tag}.png')
         try:
-            # Prepare pixel tensor and normalize
-            img_0_1 = _clip_preprocess_pixel_0_1(img, device)
-            img_0_1.requires_grad_(True)
-            img_norm = _clip_normalize(img_0_1)
+            import matplotlib.pyplot as plt
+            from matplotlib.colors import LogNorm
 
-            # Caption is omitted: text is empty
-            text = clip.tokenize([""], truncate=True).to(device)
-            with torch.no_grad():
-                text_features = model.encode_text(text)
+            vis_gray = np.mean(vis, axis=2)
 
-            image_features = model.encode_image(img_norm)
-            emb = torch.cat((image_features, text_features), 1)
-            output = linear(emb.float())
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
-            true_label = int(args.force_label)
-            loss = F.cross_entropy(output, torch.tensor([true_label], device=device))
+            ax1.imshow(np.clip(vis, 0, 1))
+            ax1.set_title(f'Average FGSM delta FFT (RGB)\neps={epsilon_value:g}, mode={args.delta_mode}')
+            ax1.axis('off')
 
-            model.zero_grad(set_to_none=True)
-            linear.zero_grad(set_to_none=True)
-            if img_0_1.grad is not None:
-                img_0_1.grad.zero_()
-            loss.backward()
+            vis_gray_log = vis_gray + 1e-10
+            vmin_log = np.percentile(vis_gray_log[vis_gray_log > 0], 1) if np.any(vis_gray_log > 0) else 1e-10
+            vmax_log = np.max(vis_gray_log)
 
-            grad = img_0_1.grad.detach()
-            adv_0_1 = fgsm_attack_pixel_space(img_0_1.detach(), float(args.epsilon), grad)
+            im = ax2.imshow(vis_gray_log, cmap='hot', norm=LogNorm(vmin=vmin_log, vmax=vmax_log))
+            ax2.set_title(f'Average FGSM delta FFT (hot, log scale)\nN={count}, skipped={skipped}')
+            ax2.axis('off')
 
-            delta = (adv_0_1 - img_0_1.detach())  # (1,3,H,W)
-            per_sample_linf.append(float(delta.abs().max().item()))
+            cbar = plt.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
+            cbar.set_label('Normalized Magnitude (log)', rotation=270, labelpad=15)
 
-            if args.delta_mode == 'abs':
-                delta = delta.abs()
+            plt.tight_layout()
+            plt.savefig(out_png, dpi=200, bbox_inches='tight')
+            plt.close()
+        except Exception:
+            out_png = None
 
-            delta_np = delta[0].detach().cpu().numpy().transpose(1, 2, 0)  # HWC
+        meta = {
+            'epsilon': float(epsilon_value),
+            'delta_mode': args.delta_mode,
+            'force_label': int(args.force_label),
+            'count': int(count),
+            'skipped': int(skipped),
+            'linf_mean': float(np.mean(per_sample_linf)) if per_sample_linf else None,
+            'linf_max': float(np.max(per_sample_linf)) if per_sample_linf else None,
+            'input': {
+                'folder': args.folder,
+                'dataset': args.dataset,
+                'split': args.split,
+                'input_json': args.input_json,
+                'json_hf_config': args.json_hf_config,
+                'json_image_field': args.json_image_field,
+                'json_no_streaming': bool(args.json_no_streaming),
+                'subset': int(args.subset) if args.subset is not None else None,
+                'reverse': bool(args.reverse),
+            },
+            'paths': {
+                'finetune_path': finetune_path,
+                'linear_path': linear_path,
+                'out_npy': out_npy,
+                'out_png': out_png,
+            },
+        }
 
-            spec = compute_fft_log_spectrum(delta_np)
-            spec_n = normalize_to_minus1_1(spec)
+        out_meta = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{eps_str}{tag}.json')
+        with open(out_meta, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, indent=2)
 
-            if sum_spec is None:
-                sum_spec = np.zeros_like(spec_n, dtype=np.float64)
+        print('\nSaved:')
+        print(' -', out_npy)
+        if out_png:
+            print(' -', out_png)
+        print(' -', out_meta)
 
-            sum_spec += spec_n.astype(np.float64)
-            count += 1
-            pbar.update(1)
-
-        except Exception as e:
-            skipped += 1
-            if args.debug:
-                print(f"[debug] Skipping {identifier}: {type(e).__name__}: {e}")
-            pbar.update(1)
-            continue
-
-    pbar.close()
-
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    tag = args.tag or ''
-    tag = f'_{tag}' if tag else ''
-
-    if count == 0:
-        raise SystemExit('No images were successfully processed.')
-
-    avg_spec = (sum_spec / float(count)).astype(np.float32)
-
-    # Save npy
-    out_npy = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{args.epsilon:g}{tag}.npy')
-    np.save(out_npy, avg_spec)
-
-    # Save a quick visualization
-    # avg_spec is [-1,1]; map to [0,1] for display
-    vis = (avg_spec + 1.0) / 2.0
-    out_png = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{args.epsilon:g}{tag}.png')
-    try:
-        import matplotlib.pyplot as plt
-        from matplotlib.colors import LogNorm
-
-        # Use grayscale average for hot colormap visualization
-        vis_gray = np.mean(vis, axis=2)
-
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-
-        # Left: RGB visualization
-        ax1.imshow(np.clip(vis, 0, 1))
-        ax1.set_title(f'Average FGSM delta FFT (RGB)\neps={args.epsilon:g}, mode={args.delta_mode}')
-        ax1.axis('off')
-
-        # Right: Hot colormap visualization with logarithmic scale
-        # Add small epsilon to avoid log(0)
-        vis_gray_log = vis_gray + 1e-10
-        vmin_log = np.percentile(vis_gray_log[vis_gray_log > 0], 1) if np.any(vis_gray_log > 0) else 1e-10
-        vmax_log = np.max(vis_gray_log)
-
-        im = ax2.imshow(vis_gray_log, cmap='hot', norm=LogNorm(vmin=vmin_log, vmax=vmax_log))
-        ax2.set_title(f'Average FGSM delta FFT (hot, log scale)\nN={count}, skipped={skipped}')
-        ax2.axis('off')
-
-        # Add colorbar
-        cbar = plt.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
-        cbar.set_label('Normalized Magnitude (log)', rotation=270, labelpad=15)
-
-        plt.tight_layout()
-        plt.savefig(out_png, dpi=200, bbox_inches='tight')
-        plt.close()
-    except Exception:
-        out_png = None
-
-    # Save metadata
-    meta = {
-        'epsilon': float(args.epsilon),
-        'delta_mode': args.delta_mode,
-        'force_label': int(args.force_label),
-        'count': int(count),
-        'skipped': int(skipped),
-        'linf_mean': float(np.mean(per_sample_linf)) if per_sample_linf else None,
-        'linf_max': float(np.max(per_sample_linf)) if per_sample_linf else None,
-        'input': {
-            'folder': args.folder,
-            'dataset': args.dataset,
-            'split': args.split,
-            'input_json': args.input_json,
-            'json_hf_config': args.json_hf_config,
-            'json_image_field': args.json_image_field,
-            'json_no_streaming': bool(args.json_no_streaming),
-            'subset': int(args.subset) if args.subset is not None else None,
-            'reverse': bool(args.reverse),
-        },
-        'paths': {
-            'finetune_path': finetune_path,
-            'linear_path': linear_path,
+        return {
+            'epsilon': float(epsilon_value),
             'out_npy': out_npy,
             'out_png': out_png,
-        },
-    }
+            'out_json': out_meta,
+            'count': int(count),
+            'skipped': int(skipped),
+        }
 
-    out_meta = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_eps{args.epsilon:g}{tag}.json')
-    with open(out_meta, 'w', encoding='utf-8') as f:
-        json.dump(meta, f, indent=2)
+    results = []
+    for eps in eps_list:
+        results.append(run_for_epsilon(float(eps)))
 
-    print('\nSaved:')
-    print(' -', out_npy)
-    if out_png:
-        print(' -', out_png)
-    print(' -', out_meta)
+    if len(results) > 1:
+        tag = args.tag or ''
+        tag = f'_{tag}' if tag else ''
+        start_s = _format_epsilon_for_filename(results[0]['epsilon'])
+        end_s = _format_epsilon_for_filename(results[-1]['epsilon'])
+        out_summary = os.path.join(args.output_dir, f'avg_fgsm_delta_fft_multi_eps{start_s}_to_{end_s}_steps{len(results)}{tag}.json')
+        summary = {
+            'epsilons': [r['epsilon'] for r in results],
+            'output_dir': args.output_dir,
+            'tag': args.tag,
+            'runs': results,
+        }
+        with open(out_summary, 'w', encoding='utf-8') as f:
+            json.dump(summary, f, indent=2)
+        print('\nMulti-epsilon summary:')
+        print(' -', out_summary)
+        
+        # Create comparative visualization with all epsilons side by side
+        try:
+            import matplotlib.pyplot as plt
+            from matplotlib.colors import LogNorm
+            
+            n_eps = len(results)
+            fig, axes = plt.subplots(2, n_eps, figsize=(5 * n_eps, 10))
+            
+            # Ensure axes is always 2D
+            if n_eps == 1:
+                axes = axes.reshape(2, 1)
+            
+            for idx, res in enumerate(results):
+                eps_val = res['epsilon']
+                npy_path = res['out_npy']
+                
+                if not os.path.exists(npy_path):
+                    continue
+                    
+                avg_spec = np.load(npy_path)
+                vis = (avg_spec + 1.0) / 2.0
+                vis_gray = np.mean(vis, axis=2)
+                
+                # Top row: RGB visualization
+                axes[0, idx].imshow(np.clip(vis, 0, 1))
+                axes[0, idx].set_title(f'ε = {eps_val:g}\n(RGB)', fontsize=10)
+                axes[0, idx].axis('off')
+                
+                # Bottom row: Grayscale log scale
+                vis_gray_log = vis_gray + 1e-10
+                vmin_log = np.percentile(vis_gray_log[vis_gray_log > 0], 1) if np.any(vis_gray_log > 0) else 1e-10
+                vmax_log = np.max(vis_gray_log)
+                
+                im = axes[1, idx].imshow(vis_gray_log, cmap='hot', norm=LogNorm(vmin=vmin_log, vmax=vmax_log))
+                axes[1, idx].set_title(f'ε = {eps_val:g}\n(Log scale)', fontsize=10)
+                axes[1, idx].axis('off')
+                
+                # Add colorbar only to the last subplot in bottom row
+                if idx == n_eps - 1:
+                    cbar = plt.colorbar(im, ax=axes[1, idx], fraction=0.046, pad=0.04)
+                    cbar.set_label('Magnitude (log)', rotation=270, labelpad=15)
+            
+            fig.suptitle(f'FGSM Delta FFT Comparison - {n_eps} epsilon values\n'
+                        f'Mode: {args.delta_mode}, Samples: {results[0]["count"]}', 
+                        fontsize=14, fontweight='bold')
+            
+            plt.tight_layout(rect=[0, 0, 1, 0.96])
+            
+            out_comparison = os.path.join(args.output_dir, 
+                                        f'avg_fgsm_delta_fft_comparison_eps{start_s}_to_{end_s}_steps{n_eps}{tag}.png')
+            plt.savefig(out_comparison, dpi=200, bbox_inches='tight')
+            plt.close()
+            
+            print('\nComparative visualization:')
+            print(' -', out_comparison)
+            
+        except Exception as e:
+            print(f'\nWarning: Could not create comparative visualization: {e}')
+            if args.debug:
+                import traceback
+                traceback.print_exc()
 
 
 if __name__ == '__main__':
