@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch import nn
 from torchvision import transforms
 import os
+import sys
 from tqdm import tqdm
 # from blipmodels import blip_decoder
 import argparse
@@ -14,6 +15,12 @@ import matplotlib.pyplot as plt
 from datasets import load_dataset
 import io
 import traceback
+
+# Add parent directory to path for blipmodels import
+_script_dir = os.path.dirname(os.path.abspath(__file__))
+_parent_dir = os.path.dirname(_script_dir)
+if _parent_dir not in sys.path:
+    sys.path.insert(0, _parent_dir)
 
 # NEW: make BLIP optional (repo may have an empty/truncated blipmodels/vit.py)
 try:
@@ -241,10 +248,19 @@ def _iter_examples_from_json_manifest(
 
         pil_img = pil_img.convert("RGB")
 
+        # Extract prompt if available (for fallback when BLIP is not available)
+        prompt = None
+        if "extra" in rec and isinstance(rec["extra"], dict):
+            if "json" in rec["extra"] and isinstance(rec["extra"]["json"], dict):
+                prompt = rec["extra"]["json"].get("prompt")
+        if prompt is None:
+            prompt = rec.get("prompt")  # fallback: direct field
+
         yield {
             "image": pil_img,
             "label": rec.get("label", None),
             "id": str(rec.get("id", rec.get("index", i))),
+            "prompt": prompt,
         }
 
 
@@ -344,6 +360,7 @@ def test_with_fgsm(
             # JSON manifest yields already normalized examples
             if input_json is not None:
                 img = example.get("image")
+                json_prompt = example.get("prompt")  # extract prompt from JSON
                 # If user forces a label, use it. Otherwise: example label -> filter_label -> default 1 (FAKE)
                 if force_label is not None:
                     true_label = int(force_label)
@@ -382,6 +399,7 @@ def test_with_fgsm(
 
                 # Get true label
                 true_label = example.get('label', filter_label if filter_label is not None else 1)
+                json_prompt = None  # no JSON prompt in standard HF mode
 
             # Process with BLIP (caption generation)
             caption_str = ""
@@ -397,7 +415,11 @@ def test_with_fgsm(
                     )
                 caption_str = caption[0] if isinstance(caption, (list, tuple)) and len(caption) > 0 else str(caption)
             else:
-                caption_str = ""  # empty text
+                # BLIP not available: use prompt from JSON if available
+                if input_json is not None and json_prompt:
+                    caption_str = json_prompt
+                else:
+                    caption_str = ""  # empty text
 
             # Tokenize caption for CLIP (context length fixed at 77)
             text = clip.tokenize([caption_str], truncate=True).to(device)
@@ -552,7 +574,7 @@ def main():
     model, preprocess = clip.load("ViT-B/32", device=device)
 
     # Load fine-tuned CLIP (optional)
-    finetune_path = "../finetune_clip.pt"
+    finetune_path = "finetune_clip.pt"
     if os.path.exists(finetune_path) and os.path.getsize(finetune_path) > 0:
         print("Loading fine-tuned CLIP model...")
         model = torch.load(finetune_path, map_location=device)
@@ -562,7 +584,7 @@ def main():
         print(f"Warning: '{finetune_path}' is missing or empty. Using base CLIP model instead.")
 
     # Load linear classifier
-    linear_path = '../clip_linear.pt'
+    linear_path = 'clip_linear.pt'
     if not (os.path.exists(linear_path) and os.path.getsize(linear_path) > 0):
         raise FileNotFoundError(
             f"Linear classifier checkpoint '{linear_path}' is missing or empty. "

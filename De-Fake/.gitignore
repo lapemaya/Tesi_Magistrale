@@ -1,0 +1,10 @@
+results/*
+blipmodels/*
+Json_folder/*
+clip_linear.pt
+finetune_clip.pt
+IF_fgsm/*
+models/*
+sd1.5_fgsm.png/*
+sd3_fgsm/*
+test_blip/*
